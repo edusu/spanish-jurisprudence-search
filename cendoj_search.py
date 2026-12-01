@@ -1,16 +1,21 @@
 #!/usr/bin/env python3
-"""CENDOJ jurisprudence search — reverse-engineered Struts/IDOL API.
+"""CENDOJ jurisprudence search over the internal Struts/IDOL `search.action` endpoint.
 
 The official Spanish jurisprudence database at poderjudicial.es exposes no
-public REST API. This module wraps the internal `search.action` endpoint that
-the JS frontend uses, handling the wire-format quirks (literal parens,
-pipe-wrapped multi-values, trailing pipe in COMUNIDAD, etc.) that broke naive
-attempts.
+public REST API. Two modes share the same arguments and JSON output:
+
+- Plain HTTP (default): posts the form body directly. Works for identifier
+  lookups (--ecli, --roj); the portal rejects free-text searches sent this way
+  even when the body is byte-identical to the browser's.
+- --ui: drives the portal's own search form in a real browser through
+  `playwright-cli` and parses the `search.action` response it triggers. Use it
+  for free-text searches. The browser session is left open for document
+  fetches and later searches.
 
 Usage:
-    cendoj_search.py "violencia género extinción" --jurisdiccion SOCIAL --comunidad CANARIAS
-    cendoj_search.py "ECLI:ES:TS:2024:1234"
-    cendoj_search.py "art 41 ET" --comunidad CANARIAS --per-page 20
+    cendoj_search.py --ui "violencia género extinción" --jurisdiccion SOCIAL --comunidad CANARIAS
+    cendoj_search.py --ecli "ECLI:ES:TSJICAN:2024:913"
+    cendoj_search.py --roj "STSJ ICAN 287/2026"
 
 Output: JSON to stdout with `total` and `items[]` (each: ref, db, fechares, url, text).
 """
@@ -20,8 +25,11 @@ import argparse
 import http.cookiejar
 import json
 import re
+import shutil
+import subprocess
 import sys
 import time
+from datetime import datetime
 from html.parser import HTMLParser
 from urllib import request
 from urllib.parse import quote, urlsplit
@@ -31,9 +39,17 @@ _u = urlsplit(BASE)
 ORIGIN = f"{_u.scheme}://{_u.netloc}"
 UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36"
+    "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
 )
 
+SORTS = (
+    "IN_FECHARESOLUCION:decreasing",
+    "IN_FECHARESOLUCION:increasing",
+    "IN_FECHAENTRADA:numberdecreasing",
+    "IP_TIPOORGANO:alphabetical",
+    "IP_TIPOORGANO:reversealphabetical",
+    "Relevance",
+)
 JURISDICCIONES = {"CIVIL", "PENAL", "CONTENCIOSO", "SOCIAL", "MILITAR", "ESPECIAL"}
 COMUNIDADES = {
     "CANARIAS", "MADRID", "CATALUÑA", "ANDALUCÍA", "ARAGÓN", "ASTURIAS",
@@ -138,13 +154,16 @@ class CendojSession:
         if "búsqueda no es válida" in html:
             return {
                 "error": "search_rejected",
-                "message": "El servidor rechazó la búsqueda (formato de body inválido o estado de sesión)",
+                "message": (
+                    "The portal rejects free-text searches that its own page did not issue. "
+                    "Rerun with --ui."
+                ),
                 "sent_body": body,
             }
         if "algo ha salido mal" in html or 'class="errorMessage"' in html:
             return {
                 "error": "server_error_or_waf",
-                "message": "El servidor devolvió la página genérica de error (probablemente WAF/rate-limit). Espera unos minutos.",
+                "message": "The server returned its generic error page (probably WAF/rate limit). Wait a few minutes.",
             }
 
         total_m = re.search(r'data-totalhits="(\d+)"', html)
@@ -218,6 +237,132 @@ def _strip_html(html: str) -> str:
     return p.text()
 
 
+INDEX_URL = f"{BASE}/indexAN.jsp"
+
+# Runs in the portal page. The widgets are set through the page's own handlers
+# (multiselect API, checkbox onclick) so the page builds JURISDICCION and
+# VALUESCOMUNIDAD itself, exactly as for a user click.
+_UI_FORM_JS = """() => {
+  const p = __PARAMS__, f = (id) => document.getElementById('frmBusquedajurisprudencia_' + id);
+  document.getElementById('modalAvisoLegal')?.remove();
+  document.querySelector('.modal-backdrop')?.remove();
+  document.body.classList.remove('modal-open');
+  for (const [k, v] of Object.entries(p.fields)) f(k).value = v;
+  if (p.jurisdiccion.length) $(f('JURISDICCION')).multiselect('select', p.jurisdiccion);
+  if (p.comunidad) {
+    const cb = document.getElementById('chkCOM_' + p.comunidad);
+    if (!cb) throw new Error('comunidad checkbox not found: ' + p.comunidad);
+    if (!cb.checked) cb.click();
+  }
+  return 'ok';
+}"""
+
+_UI_INVALID_FIELDS_JS = (
+    "() => [...document.querySelectorAll('#frmBusquedajurisprudencia .error')].map(e => e.id).join(',')"
+)
+
+
+def _pw(*args: str) -> str:
+    r = subprocess.run(["playwright-cli", "--raw", *args], capture_output=True, text=True, timeout=90)
+    if r.returncode:
+        raise RuntimeError(f"playwright-cli {args[0]} failed: {(r.stderr or r.stdout).strip()[:300]}")
+    return r.stdout
+
+
+def _search_requests() -> dict[str, int | None]:
+    """Map request number -> HTTP status (None while pending) for search.action calls."""
+    found = re.findall(
+        r"^(\d+)\. \[POST\] \S*/search\.action(?: => \[(\d+)\])?", _pw("requests"), re.M
+    )
+    return {n: int(status) if status else None for n, status in found}
+
+
+def ui_search(
+    text: str,
+    *,
+    jurisdiccion: list[str] | None = None,
+    comunidad: str | None = None,
+    fecha_desde: str | None = None,
+    fecha_hasta: str | None = None,
+    roj: str | None = None,
+    ecli: str | None = None,
+    ponente: str | None = None,
+    start: int = 1,
+    per_page: int = 10,
+    sort: str = "IN_FECHARESOLUCION:decreasing",
+) -> dict:
+    """Run the search through the portal's own form in the playwright-cli browser."""
+    if start != 1:
+        return {
+            "error": "unsupported_in_ui_mode",
+            "flag": "--start",
+            "message": "The portal form always restarts at the first result; --start is not supported with --ui.",
+        }
+    # A finished search hides the form, so every query starts from a fresh page.
+    try:
+        _pw("goto", INDEX_URL)
+    except RuntimeError:
+        _pw("open", INDEX_URL)
+
+    fields = {
+        key: value
+        for key, value in (
+            ("FECHARESOLUCIONDESDE", fecha_desde),
+            ("FECHARESOLUCIONHASTA", fecha_hasta),
+            ("ROJ", roj),
+            ("ECLI", ecli),
+            ("PONENTE", ponente),
+        )
+        if value
+    }
+    fields.update(sort=sort, recordsPerPage=str(per_page))
+    params = {"fields": fields, "jurisdiccion": jurisdiccion or [], "comunidad": comunidad}
+    _pw("eval", _UI_FORM_JS.replace("__PARAMS__", json.dumps(params)))
+    if text:
+        _pw("fill", "#frmBusquedajurisprudencia_TEXT", text)
+
+    seen = set(_search_requests())
+    _pw("click", "#srcjur_search")
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        time.sleep(0.5)
+        for n, status in _search_requests().items():
+            if n in seen or status is None:
+                continue
+            seen.add(n)
+            # The page fires other search.action calls (e.g. queryLastSentences); ours is action=query.
+            body = _pw("request-body", n)
+            if not body.startswith("action=query&"):
+                continue
+            if status >= 400:
+                return {
+                    "error": "server_error_or_waf",
+                    "status": status,
+                    "message": "The portal answered the search with an HTTP error (probably WAF/rate limit). Wait a few minutes.",
+                }
+            result = CendojSession._parse(_pw("response-body", n), body=body)
+            if result.get("error") == "search_rejected":
+                result["message"] = "The portal rejected the search its own form issued; check the filter values."
+            return result
+
+    invalid = json.loads(_pw("eval", _UI_INVALID_FIELDS_JS) or '""')
+    return {
+        "error": "ui_no_response",
+        "message": "No search request was observed after clicking Buscar."
+        + (f" The page flagged these fields as invalid: {invalid}" if invalid else ""),
+    }
+
+
+def _date(s: str) -> str:
+    try:
+        if re.fullmatch(r"\d{2}/\d{2}/\d{4}", s):
+            datetime.strptime(s, "%d/%m/%Y")
+            return s
+    except ValueError:
+        pass
+    raise argparse.ArgumentTypeError(f"expected a valid dd/mm/yyyy date, got {s!r}")
+
+
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(
         description=(
@@ -226,7 +371,7 @@ def main(argv: list[str] | None = None) -> int:
             "after a few rapid requests from the same IP."
         ),
     )
-    p.add_argument("query", help="free-text query")
+    p.add_argument("query", nargs="?", default="", help="free-text query (needs --ui)")
     p.add_argument(
         "-j",
         "--jurisdiccion",
@@ -241,32 +386,53 @@ def main(argv: list[str] | None = None) -> int:
         metavar="COMUNIDAD",
         help="autonomous community (e.g. CANARIAS, MADRID, CATALUÑA)",
     )
-    p.add_argument("--desde", help="date from (dd/mm/yyyy)")
-    p.add_argument("--hasta", help="date to (dd/mm/yyyy)")
+    p.add_argument("--desde", type=_date, help="date from (dd/mm/yyyy)")
+    p.add_argument("--hasta", type=_date, help="date to (dd/mm/yyyy)")
     p.add_argument("--roj", help="exact ROJ (e.g. 'STSJ ICAN 287/2026')")
     p.add_argument("--ecli", help="exact ECLI (e.g. 'ECLI:ES:TS:2014:3877')")
     p.add_argument("--ponente", help="ponente name substring")
-    p.add_argument("--start", type=int, default=1, help="pagination offset (1, 11, 21...)")
-    p.add_argument("--per-page", type=int, default=10, help="results per page")
+    p.add_argument("--start", type=int, default=1, help="pagination offset (1, 11, 21...); plain HTTP only")
+    # The portal's own selectors offer only these values; --per-page 15 was rejected as invalid.
+    p.add_argument("--per-page", type=int, default=10, choices=(10, 20, 30, 50), help="results per page")
     p.add_argument(
         "--sort",
         default="IN_FECHARESOLUCION:decreasing",
-        help="IDOL sort expression (default: most recent first)",
+        choices=SORTS,
+        help="sort order (default: most recent first)",
     )
     p.add_argument("--delay", type=float, default=0.5, help="seconds to wait after bootstrap")
     p.add_argument("--truncate", type=int, default=0, help="truncate `text` field to N chars (0 = no limit)")
+    p.add_argument(
+        "--ui",
+        action="store_true",
+        help="search through the portal's own form via playwright-cli (required for free text)",
+    )
     args = p.parse_args(argv)
+    if not (args.query or args.ecli or args.roj or args.ponente):
+        p.error("give a query or at least one of --ecli, --roj, --ponente")
+    # The portal page answers this case with a blocking alert() instead of searching.
+    if args.desde and args.hasta and (
+        datetime.strptime(args.hasta, "%d/%m/%Y") < datetime.strptime(args.desde, "%d/%m/%Y")
+    ):
+        p.error("--hasta is earlier than --desde")
 
-    s = CendojSession()
-    try:
-        s.bootstrap()
-    except Exception as e:
-        print(json.dumps({"error": "bootstrap_failed", "message": str(e)}, ensure_ascii=False))
-        return 2
-    time.sleep(args.delay)
+    if args.ui:
+        if not shutil.which("playwright-cli"):
+            print(json.dumps({"error": "playwright_cli_missing", "message": "--ui needs playwright-cli on PATH"}))
+            return 2
+        search = ui_search
+    else:
+        s = CendojSession()
+        try:
+            s.bootstrap()
+        except Exception as e:
+            print(json.dumps({"error": "bootstrap_failed", "message": str(e)}, ensure_ascii=False))
+            return 2
+        time.sleep(args.delay)
+        search = s.search
 
     try:
-        result = s.search(
+        result = search(
             args.query,
             jurisdiccion=args.jurisdiccion,
             comunidad=args.comunidad,
