@@ -32,7 +32,6 @@ import re
 import shutil
 import subprocess
 import sys
-import tempfile
 import time
 from base64 import b64decode
 from datetime import datetime
@@ -100,7 +99,8 @@ MAX_RESULTS = 200
 # Consecutive search/document requests, across invocations, are kept at least this many
 # seconds apart; the time of the last one is shared through LAST_REQUEST_FILE.
 MIN_REQUEST_GAP = 5
-LAST_REQUEST_FILE = Path(tempfile.gettempdir()) / "cendoj_search.last_request"
+# Kept under the home directory, not the shared temp dir, where another local user could plant a symlink at this path.
+LAST_REQUEST_FILE = Path.home() / ".cache" / "cendoj_search" / "last_request"
 DOC_URL = re.compile(rf"{re.escape(BASE)}/[A-Z]+/openDocument/([0-9a-f]{{32}})/\d{{8}}")
 
 
@@ -129,6 +129,7 @@ def _space_requests() -> None:
         print(f"waiting {wait:.1f}s between portal requests", file=sys.stderr)
         time.sleep(wait)
     try:
+        LAST_REQUEST_FILE.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         LAST_REQUEST_FILE.write_text(str(time.time()))
     except OSError:
         pass
