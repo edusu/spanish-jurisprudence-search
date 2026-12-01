@@ -39,11 +39,11 @@ from html import unescape
 from html.parser import HTMLParser
 from pathlib import Path
 from urllib import request
-from urllib.parse import quote, urlsplit
+from urllib.parse import urlencode
 
-BASE = "https://www.poderjudicial.es/search"
-_u = urlsplit(BASE)
-ORIGIN = f"{_u.scheme}://{_u.netloc}"
+ORIGIN = "https://www.poderjudicial.es"
+BASE = f"{ORIGIN}/search"
+INDEX_URL = f"{BASE}/indexAN.jsp"
 UA = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/158.0.0.0 Safari/537.36"
@@ -104,17 +104,21 @@ LAST_REQUEST_FILE = Path.home() / ".cache" / "cendoj_search" / "last_request"
 DOC_URL = re.compile(rf"{re.escape(BASE)}/[A-Z]+/openDocument/([0-9a-f]{{32}})/\d{{8}}")
 
 
-def _enc(s: str) -> str:
-    """Wire-format encoder.
-
-    Two non-obvious requirements observed when capturing the real XHR:
-    - Parens '(' ')' must stay literal — IDOL parses them as syntax inside
-      VALUESCOMUNIDAD; if percent-encoded the search is rejected as invalid.
-    - Spaces must be '+' (form-urlencoded), not '%20' (which `urllib.quote`
-      emits by default). Same: '%20' triggers "búsqueda no es válida".
-    Everything else (including ':' inside `sort`) is encoded normally.
-    """
-    return quote(s, safe="()").replace("%20", "+")
+def _text_fields(
+    fecha_desde: str | None, fecha_hasta: str | None, roj: str | None, ecli: str | None, ponente: str | None
+) -> dict[str, str]:
+    """The non-empty text filters, keyed by their form field (and wire) name."""
+    return {
+        key: value
+        for key, value in (
+            ("FECHARESOLUCIONDESDE", fecha_desde),
+            ("FECHARESOLUCIONHASTA", fecha_hasta),
+            ("ROJ", roj),
+            ("ECLI", ecli),
+            ("PONENTE", ponente),
+        )
+        if value
+    }
 
 
 def _space_requests() -> None:
@@ -140,18 +144,16 @@ class CendojSession:
         cj = http.cookiejar.CookieJar()
         self.opener = request.build_opener(request.HTTPCookieProcessor(cj))
         self.opener.addheaders = [("User-Agent", UA)]
-        self._bootstrapped = False
 
     def bootstrap(self) -> None:
-        with self.opener.open(f"{BASE}/indexAN.jsp", timeout=15) as r:
+        with self.opener.open(INDEX_URL, timeout=15) as r:
             r.read()
-        self._bootstrapped = True
 
     def search(
         self,
         text: str,
         *,
-        jurisdiccion: str | list[str] | None = None,
+        jurisdiccion: list[str] | None = None,
         comunidad: str | None = None,
         fecha_desde: str | None = None,
         fecha_hasta: str | None = None,
@@ -162,47 +164,31 @@ class CendojSession:
         tipo_organo: list[str] | None = None,
         start: int = 1,
         per_page: int = 10,
-        sort: str = "IN_FECHARESOLUCION:decreasing",
+        sort: str = SORTS[0],
     ) -> dict:
-        if not self._bootstrapped:
-            self.bootstrap()
-
-        parts = [
-            "action=query",
-            f"sort={_enc(sort)}",
-            f"recordsPerPage={per_page}",
-            "databasematch=AN",
-            f"start={start}",
-            f"TEXT={_enc(text)}",
+        pairs = [
+            ("action", "query"),
+            ("sort", sort),
+            ("recordsPerPage", per_page),
+            ("databasematch", "AN"),
+            ("start", start),
+            ("TEXT", text),
         ]
         if jurisdiccion:
-            vals = [jurisdiccion] if isinstance(jurisdiccion, str) else list(jurisdiccion)
-            for v in vals:
-                if v not in JURISDICCIONES:
-                    raise ValueError(f"jurisdiccion must be one of {JURISDICCIONES}, got {v!r}")
-            parts.append(f"JURISDICCION={_enc(''.join(f'|{v}|' for v in vals))}")
+            pairs.append(("JURISDICCION", "".join(f"|{v}|" for v in jurisdiccion)))
         if comunidad:
-            if comunidad not in COMUNIDADES:
-                raise ValueError(f"comunidad must be one of {COMUNIDADES}, got {comunidad!r}")
             # Wire format observed: "CANARIAS(C) | "  (name + "(C)" + space + "|" + trailing space)
-            parts.append(f"VALUESCOMUNIDAD={_enc(comunidad + '(C) | ')}")
+            pairs.append(("VALUESCOMUNIDAD", comunidad + "(C) | "))
         if tipo_resolucion:
             leaves = dict.fromkeys(v for t in tipo_resolucion for v in TIPOS_RESOLUCION[t])
-            parts.append(f"SUBTIPORESOLUCION={_enc('|'.join(leaves))}")
+            pairs.append(("SUBTIPORESOLUCION", "|".join(leaves)))
         if tipo_organo:
             # Like the page's parseForm: each selected option wrapped in its own pipes.
-            parts.append(f"TIPOORGANOPUB={_enc(''.join(f'|{TIPOS_ORGANO[o]}|' for o in tipo_organo))}")
-        for key, value in (
-            ("FECHARESOLUCIONDESDE", fecha_desde),
-            ("FECHARESOLUCIONHASTA", fecha_hasta),
-            ("ROJ", roj),
-            ("ECLI", ecli),
-            ("PONENTE", ponente),
-        ):
-            if value:
-                parts.append(f"{key}={_enc(value)}")
-
-        body = "&".join(parts).encode("utf-8")
+            pairs.append(("TIPOORGANOPUB", "".join(f"|{TIPOS_ORGANO[o]}|" for o in tipo_organo)))
+        pairs += _text_fields(fecha_desde, fecha_hasta, roj, ecli, ponente).items()
+        # IDOL rejects the search ("búsqueda no es válida") if the parens of VALUESCOMUNIDAD
+        # are percent-encoded or spaces are sent as '%20'; urlencode already emits '+'.
+        body = urlencode(pairs, safe="()").encode("utf-8")
 
         req = request.Request(
             f"{BASE}/search.action",
@@ -211,7 +197,7 @@ class CendojSession:
                 "Content-Type": "application/x-www-form-urlencoded; charset=UTF-8",
                 "X-Requested-With": "XMLHttpRequest",
                 "Accept": "text/html, */*; q=0.01",
-                "Referer": f"{BASE}/indexAN.jsp",
+                "Referer": INDEX_URL,
                 "Origin": ORIGIN,
             },
         )
@@ -219,76 +205,64 @@ class CendojSession:
         with self.opener.open(req, timeout=20) as r:
             html = r.read().decode("utf-8", errors="replace")
 
-        return self._parse(html, body=body.decode())
+        return _parse(html, body=body.decode())
 
-    @staticmethod
-    def _parse(html: str, *, body: str = "") -> dict:
-        if "búsqueda no es válida" in html:
-            return {
-                "error": "search_rejected",
-                "message": (
-                    "The portal rejects free-text searches that its own page did not issue. "
-                    "Rerun with --ui."
-                ),
-                "sent_body": body,
+
+def _parse(html: str, *, body: str = "") -> dict:
+    if "búsqueda no es válida" in html:
+        return {
+            "error": "search_rejected",
+            "message": (
+                "The portal rejects free-text searches that its own page did not issue. "
+                "Rerun with --ui."
+            ),
+            "sent_body": body,
+        }
+    if "algo ha salido mal" in html or 'class="errorMessage"' in html:
+        return {
+            "error": "server_error_or_waf",
+            "message": "The server returned its generic error page (probably WAF/rate limit). Wait a few minutes.",
+        }
+
+    total_m = re.search(r'data-totalhits="(\d+)"', html)
+    total = int(total_m.group(1)) if total_m else 0
+
+    items = []
+    for attrs, inner in _iter_doc_blocks(html):
+        link_m = re.search(r'data-link="([^"]+)"', inner)
+        url = link_m.group(1) if link_m else None
+        items.append(
+            {
+                "ref": attrs.get("data-ref"),
+                "db": attrs.get("data-db"),
+                "fechares": attrs.get("data-fechares"),
+                "url": url,
+                **_doc_fields(inner),
+                "text": _strip_html(inner),
             }
-        if "algo ha salido mal" in html or 'class="errorMessage"' in html:
-            return {
-                "error": "server_error_or_waf",
-                "message": "The server returned its generic error page (probably WAF/rate limit). Wait a few minutes.",
-            }
+        )
 
-        total_m = re.search(r'data-totalhits="(\d+)"', html)
-        total = int(total_m.group(1)) if total_m else 0
+    return {"total": total, "count": len(items), "items": items}
 
-        items = []
-        for m in _iter_doc_blocks(html):
-            attrs = m["attrs"]
-            inner = m["inner"]
-            link_m = re.search(r'data-link="([^"]+)"', inner)
-            url = link_m.group(1) if link_m else None
-            items.append(
-                {
-                    "ref": attrs.get("data-ref"),
-                    "db": attrs.get("data-db"),
-                    "fechares": attrs.get("data-fechares"),
-                    "url": url,
-                    **_doc_fields(inner),
-                    "text": _strip_html(inner),
-                }
-            )
 
-        return {"total": total, "count": len(items), "items": items}
+_DOC_BLOCK = re.compile(r'<div\s+class="row searchresult doc"([^>]*)>')
+_DIV_TAG = re.compile(r"<div|</div>")
 
 
 def _iter_doc_blocks(html: str):
-    """Yield each `<div class="row searchresult doc" ...>...</div>` block.
+    """Yield (attrs, inner) for each `<div class="row searchresult doc" ...>...</div>` block.
 
-    Uses a small state machine over the marker `class="row searchresult doc"`,
-    counting nested <div> tags to find the matching close. This is more robust
-    than regex on the closing tag because the body may itself contain nested divs.
+    Nested <div> tags are counted to find the matching close, since the body
+    contains nested divs; a block left unclosed (truncated HTML) yields nothing.
     """
-    pattern = re.compile(r'<div\s+class="row searchresult doc"([^>]*)>')
-    for opening in pattern.finditer(html):
-        attrs_str = opening.group(1)
-        attrs = dict(re.findall(r'(\w[\w-]*)="([^"]*)"', attrs_str))
-        i = opening.end()
+    for opening in _DOC_BLOCK.finditer(html):
         depth = 1
-        n = len(html)
-        while i < n and depth > 0:
-            next_open = html.find("<div", i)
-            next_close = html.find("</div>", i)
-            if next_close == -1:
+        for tag in _DIV_TAG.finditer(html, opening.end()):
+            depth += 1 if tag.group() == "<div" else -1
+            if depth == 0:
+                attrs = dict(re.findall(r'(\w[\w-]*)="([^"]*)"', opening.group(1)))
+                yield attrs, html[opening.end() : tag.start()]
                 break
-            if next_open != -1 and next_open < next_close:
-                depth += 1
-                i = next_open + 4
-            else:
-                depth -= 1
-                if depth == 0:
-                    yield {"attrs": attrs, "inner": html[opening.end() : next_close]}
-                    break
-                i = next_close + 6
 
 
 _META_KEYS = {
@@ -343,9 +317,6 @@ def _strip_html(html: str) -> str:
     p = _TextExtractor()
     p.feed(html)
     return p.text()
-
-
-INDEX_URL = f"{BASE}/indexAN.jsp"
 
 # Runs in the portal page. The widgets are set through the page's own handlers
 # (multiselect API, checkbox onclick) so the page builds JURISDICCION and
@@ -413,11 +384,21 @@ def _await_query(seen: set[str]) -> dict | None:
                     "status": status,
                     "message": "The portal answered the search with an HTTP error (probably WAF/rate limit). Wait a few minutes.",
                 }
-            result = CendojSession._parse(_pw("response-body", n), body=body)
+            result = _parse(_pw("response-body", n), body=body)
             if result.get("error") == "search_rejected":
                 result["message"] = "The portal rejected the search its own form issued; check the filter values."
             return result
     return None
+
+
+def _run_query(seen: set[str], action: str, *pw_args: str) -> dict:
+    """Run one playwright-cli command that makes the page search, and return the parsed response."""
+    _space_requests()
+    _pw(*pw_args)
+    return _await_query(seen) or {
+        "error": "ui_no_response",
+        "message": f"No search request was observed after {action}.",
+    }
 
 
 def ui_search(
@@ -434,7 +415,7 @@ def ui_search(
     tipo_organo: list[str] | None = None,
     start: int = 1,
     per_page: int = 10,
-    sort: str = "IN_FECHARESOLUCION:decreasing",
+    sort: str = SORTS[0],
 ) -> dict:
     """Run the search through the portal's own form in the playwright-cli browser.
 
@@ -448,17 +429,7 @@ def ui_search(
     except RuntimeError:
         _pw("open", INDEX_URL)
 
-    fields = {
-        key: value
-        for key, value in (
-            ("FECHARESOLUCIONDESDE", fecha_desde),
-            ("FECHARESOLUCIONHASTA", fecha_hasta),
-            ("ROJ", roj),
-            ("ECLI", ecli),
-            ("PONENTE", ponente),
-        )
-        if value
-    }
+    fields = _text_fields(fecha_desde, fecha_hasta, roj, ecli, ponente)
     fields.update(sort=sort, recordsPerPage=str(per_page))
     params = {
         "fields": fields,
@@ -472,30 +443,21 @@ def ui_search(
         _pw("fill", "#frmBusquedajurisprudencia_TEXT", text)
 
     seen = set(_search_requests())
-    _space_requests()
-    _pw("click", "#srcjur_search")
-    result = _await_query(seen)
-    if result is None:
+    result = _run_query(seen, "clicking Buscar", "click", "#srcjur_search")
+    if result.get("error") == "ui_no_response":
         invalid = json.loads(_pw("eval", _UI_INVALID_FIELDS_JS) or '""')
-        return {
-            "error": "ui_no_response",
-            "message": "No search request was observed after clicking Buscar."
-            + (f" The page flagged these fields as invalid: {invalid}" if invalid else ""),
-        }
+        if invalid:
+            result["message"] += f" The page flagged these fields as invalid: {invalid}"
     if start == 1 or "error" in result:
         return result
     # The paginator only reaches the first MAX_RESULTS hits; past them there is nothing to fetch.
     if start > min(result["total"], MAX_RESULTS):
         return {"total": result["total"], "count": 0, "items": []}
 
-    seen = set(_search_requests())
     page = (start - 1) // per_page + 1
-    _space_requests()
-    _pw("eval", f"() => {{ goToPage('jurisprudencia', {json.dumps(page)}); return 'ok'; }}")
-    return _await_query(seen) or {
-        "error": "ui_no_response",
-        "message": f"No search request was observed after moving to page {page}.",
-    }
+    return _run_query(
+        seen, f"moving to page {page}", "eval", f"() => {{ goToPage('jurisprudencia', {json.dumps(page)}); return 'ok'; }}"
+    )
 
 
 def fetch_document(url: str, out_dir: str) -> dict:
@@ -610,7 +572,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--per-page", type=int, default=10, choices=(10, 20, 30, 50), help="results per page")
     p.add_argument(
         "--sort",
-        default="IN_FECHARESOLUCION:decreasing",
+        default=SORTS[0],
         choices=SORTS,
         help="sort order (default: most recent first; Relevance = the portal's 'Coincidencia')",
     )

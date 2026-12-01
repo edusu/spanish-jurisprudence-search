@@ -6,7 +6,7 @@ from pathlib import Path
 from unittest import mock
 
 import cendoj_search
-from cendoj_search import MIN_REQUEST_GAP, CendojSession, _enc, _space_requests, main
+from cendoj_search import MIN_REQUEST_GAP, CendojSession, _parse, _space_requests, main
 
 # Trimmed from a real search.action response: the first block keeps the real
 # markup (title links, metadatos, summary, actions); the second has none of it.
@@ -50,7 +50,7 @@ RESULTS_HTML = """
 
 class ParseTest(unittest.TestCase):
     def test_results(self):
-        r = CendojSession._parse(RESULTS_HTML)
+        r = _parse(RESULTS_HTML)
         self.assertEqual((r["total"], r["count"]), (42, 2))
         first = r["items"][0]
         self.assertEqual(first["ref"], "11918545")
@@ -63,10 +63,8 @@ class ParseTest(unittest.TestCase):
         self.assertEqual(r["items"][1]["text"], "Second result")
 
     def test_structured_fields(self):
-        first, second = CendojSession._parse(RESULTS_HTML)["items"]
-        self.assertEqual(
-            {k: first[k] for k in ("roj", "ecli", "organo", "ponente", "n_resolucion", "n_recurso", "municipio", "resumen")},
-            {
+        first, second = _parse(RESULTS_HTML)["items"]
+        expected = {
                 "roj": "STSJ ICAN 3616/2026",
                 "ecli": "ECLI:ES:TSJICAN:2026:3616",
                 "organo": "STSJ Canarias",
@@ -75,30 +73,24 @@ class ParseTest(unittest.TestCase):
                 "n_recurso": "59/2024",
                 "municipio": "Palmas de Gran Canaria (Las)",
                 "resumen": "declarado como despido colectivo nulo & readmisión",
-            },
-        )
-        for key in ("roj", "ecli", "organo", "ponente", "n_resolucion", "n_recurso", "municipio", "resumen"):
+        }
+        for key, value in expected.items():
+            self.assertEqual(first[key], value, key)
             self.assertIsNone(second[key], key)
 
     def test_search_rejected(self):
-        r = CendojSession._parse("<p>La búsqueda no es válida</p>", body="action=query&TEXT=x")
+        r = _parse("<p>La búsqueda no es válida</p>", body="action=query&TEXT=x")
         self.assertEqual(r["error"], "search_rejected")
         self.assertIn("--ui", r["message"])
         self.assertEqual(r["sent_body"], "action=query&TEXT=x")
 
     def test_error_page(self):
-        r = CendojSession._parse("<h1>Vaya, algo ha salido mal</h1>")
+        r = _parse("<h1>Vaya, algo ha salido mal</h1>")
         self.assertEqual(r["error"], "server_error_or_waf")
 
 
-class EncTest(unittest.TestCase):
-    def test_literal_parens_and_plus_spaces(self):
-        self.assertEqual(_enc("CANARIAS(C) | "), "CANARIAS(C)+%7C+")
-        self.assertEqual(_enc("despido nulo"), "despido+nulo")
-
-
 class HttpBodyTest(unittest.TestCase):
-    def test_tipo_filters_wire_format(self):
+    def test_wire_format(self):
         sent = []
 
         class FakeOpener:
@@ -107,13 +99,43 @@ class HttpBodyTest(unittest.TestCase):
                 return io.BytesIO(b"")
 
         s = CendojSession()
-        s.opener, s._bootstrapped = FakeOpener(), True
+        s.opener = FakeOpener()
         with mock.patch.object(cendoj_search, "_space_requests"):
-            s.search("", ecli="ECLI:ES:TS:2014:3877", tipo_resolucion=["SENTENCIA", "SENTENCIA_OTRAS", "ACUERDO"], tipo_organo=["TSJ", "AP"], jurisdiccion=["CIVIL", "SOCIAL"])
-        # Same encoding the portal page sent for --tipo-resolucion SENTENCIA --tipo-organo TSJ.
-        self.assertIn("&SUBTIPORESOLUCION=SENTENCIA+CASACION%7CSENTENCIA+OTRAS%7CACUERDO", sent[0])
-        self.assertIn("&TIPOORGANOPUB=%7C31%7C31201202%7C33%7C34%7C%7C37%7C", sent[0])
-        self.assertIn("&JURISDICCION=%7CCIVIL%7C%7CSOCIAL%7C", sent[0])
+            s.search(
+                "despido nulo (art. 55) a+b/c ñ",
+                jurisdiccion=["CIVIL", "SOCIAL"],
+                comunidad="CASTILLA_Y_LEÓN",
+                tipo_resolucion=["SENTENCIA", "SENTENCIA_OTRAS", "ACUERDO"],
+                tipo_organo=["TSJ", "AP"],
+                fecha_desde="01/01/2020",
+                fecha_hasta="31/12/2024",
+                roj="STSJ ICAN 287/2026",
+                ecli="ECLI:ES:TSJICAN:2024:913",
+                ponente="José María Pérez",
+                start=21,
+                per_page=20,
+                sort="IP_TIPOORGANO:alphabetical",
+            )
+        # Literal parens and '+' spaces as the portal page sends them; SUBTIPORESOLUCION and
+        # TIPOORGANOPUB match what it sent for --tipo-resolucion SENTENCIA --tipo-organo TSJ.
+        self.assertEqual(
+            sent[0],
+            "action=query&"
+            "sort=IP_TIPOORGANO%3Aalphabetical&"
+            "recordsPerPage=20&"
+            "databasematch=AN&"
+            "start=21&"
+            "TEXT=despido+nulo+(art.+55)+a%2Bb%2Fc+%C3%B1&"
+            "JURISDICCION=%7CCIVIL%7C%7CSOCIAL%7C&"
+            "VALUESCOMUNIDAD=CASTILLA_Y_LE%C3%93N(C)+%7C+&"
+            "SUBTIPORESOLUCION=SENTENCIA+CASACION%7CSENTENCIA+OTRAS%7CACUERDO&"
+            "TIPOORGANOPUB=%7C31%7C31201202%7C33%7C34%7C%7C37%7C&"
+            "FECHARESOLUCIONDESDE=01%2F01%2F2020&"
+            "FECHARESOLUCIONHASTA=31%2F12%2F2024&"
+            "ROJ=STSJ+ICAN+287%2F2026&"
+            "ECLI=ECLI%3AES%3ATSJICAN%3A2024%3A913&"
+            "PONENTE=Jos%C3%A9+Mar%C3%ADa+P%C3%A9rez",
+        )
 
 
 class SpaceRequestsTest(unittest.TestCase):
