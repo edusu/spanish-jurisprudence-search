@@ -7,15 +7,16 @@ description: Search Spanish jurisprudence at CENDOJ (Poder Judicial). Use when u
 
 Searches the official Spanish jurisprudence database at `poderjudicial.es/search`. There is **no public REST API**; the portal's JS frontend posts to an internal Struts/IDOL `search.action` endpoint, and the script parses that endpoint's XHTML response into JSON.
 
-The portal only accepts **free-text** searches issued by its own page: a direct POST with a byte-identical body comes back as "*búsqueda no es válida*". So free text goes through `--ui`, which drives the real form in a browser via `playwright-cli`. Identifier lookups (`--ecli`, `--roj`) work over plain HTTP.
+The portal only accepts **free-text** searches issued by its own page: a direct POST with a byte-identical body comes back as "*búsqueda no es válida*". So any query with free text runs in a browser automatically, driving the real form via `playwright-cli`. Identifier lookups (`--ecli`, `--roj`) with no free text work over plain HTTP.
 
 ## Tooling
 
 `<skill-path>` below is this skill's own base directory, reported when the skill loads. The script sits at its root, so the skill works from whatever location it is installed in — do not hardcode an absolute path.
 
 - `<skill-path>/cendoj_search.py` — pure-stdlib Python script, same arguments and JSON output in both modes:
-  - **`--ui` (use for any free-text query)**: fills and submits the portal's own form in the `playwright-cli` browser session, then parses the `search.action` response that the page receives. Needs `playwright-cli` on PATH. See "`--ui` mode" below.
-  - **Plain HTTP (default)**: bootstraps a session with `urllib` and posts the form body. Use it for `--ecli` / `--roj` lookups. A free-text query sent this way returns `{"error": "search_rejected"}`; rerun it with `--ui`.
+  - **Browser (automatic for any free-text query)**: fills and submits the portal's own form in the `playwright-cli` browser session, then parses the `search.action` response that the page receives. Needs `playwright-cli` on PATH. `--ui` forces it for a lookup with no free text. See "Browser mode" below.
+  - **Plain HTTP (default for lookups)**: bootstraps a session with `urllib` and posts the form body. Used for `--ecli` / `--roj` / `--ponente` lookups without free text.
+  - **`--fetch <url> --out <dir>`**: downloads one result document as a PDF through the browser session. See "Document fetch" below.
 
 ## When to use it
 
@@ -28,23 +29,43 @@ Trigger on any of these:
 ## Quick usage
 
 ```bash
-# Free-text search (needs --ui)
-<skill-path>/cendoj_search.py --ui "responsabilidad patrimonial sanitaria"
+# Free-text search (runs in the browser automatically)
+<skill-path>/cendoj_search.py "responsabilidad patrimonial sanitaria"
 
-# Filtered: sala social + Canarias + fechas
-<skill-path>/cendoj_search.py --ui "despido nulo víctima violencia género" \
+# Filtered: sala social + Canarias + fechas + sentencias of the TSJ
+<skill-path>/cendoj_search.py "despido nulo víctima violencia género" \
   --jurisdiccion SOCIAL --comunidad CANARIAS \
+  --tipo-resolucion SENTENCIA --tipo-organo TSJ \
   --desde 01/01/2023 --hasta 31/12/2024 --per-page 20
+
+# Second page of 10 results
+<skill-path>/cendoj_search.py "despido nulo" --jurisdiccion SOCIAL --start 11
 
 # Lookup by exact identifier (plain HTTP is enough)
 <skill-path>/cendoj_search.py --ecli "ECLI:ES:TSJICAN:2024:913"
 <skill-path>/cendoj_search.py --roj "STSJ ICAN 287/2026"
 
-# Truncate the `text` field for compact output
-<skill-path>/cendoj_search.py --ui "..." --truncate 300
+# Truncate `text` and `resumen` for compact output
+<skill-path>/cendoj_search.py "..." --truncate 300
+
+# Download one document from a result's `url`
+<skill-path>/cendoj_search.py --fetch "<url-from-result>" --out /tmp/cendoj
 ```
 
-Output is JSON to stdout: `{"total": N, "count": M, "items": [...]}`. Each item has `ref`, `db`, `fechares` (YYYYMMDD), `url` (link to the full document), and `text` (extracted résumé / first paragraph).
+Output is JSON to stdout: `{"total": N, "count": M, "items": [...]}`. `total` is the portal's hit count; only the first 200 can be paged through. Each item has:
+
+| Key | Content |
+|---|---|
+| `ref`, `db` | portal reference and database |
+| `fechares` | resolution date, `YYYYMMDD` |
+| `url` | link to the full document (input for `--fetch`) |
+| `roj`, `ecli` | identifiers |
+| `organo` | heading of the result, e.g. `STSJ Canarias` |
+| `ponente`, `n_resolucion`, `n_recurso`, `municipio` | metadata listed under the heading |
+| `resumen` | text of the summary block (IDOL's "Resumen Automático", an extract chosen for the query) |
+| `text` | the whole result block flattened, labels included |
+
+A field the result does not show is `null`.
 
 ## Filter values
 
@@ -54,8 +75,10 @@ Output is JSON to stdout: `{"total": N, "count": M, "items": [...]}`. Each item 
 | `--comunidad` | `CANARIAS`, `MADRID`, `CATALUÑA`, `ANDALUCÍA`, `ARAGÓN`, `ASTURIAS`, `BALEARES`, `CANTABRIA`, `CASTILLA_LA_MANCHA`, `CASTILLA_Y_LEÓN`, `CEUTA`, `COMUNIDAD_VALENCIANA`, `EXTREMADURA`, `GALICIA`, `LA_RIOJA`, `MELILLA`, `MURCIA`, `NAVARRA`, `PAÍS_VASCO` |
 | `--desde` / `--hasta` | `dd/mm/yyyy` |
 | `--per-page` | `10`, `20`, `30`, `50` (the portal rejects other values) |
-| `--sort` | `IN_FECHARESOLUCION:decreasing` (default), `IN_FECHARESOLUCION:increasing`, `IN_FECHAENTRADA:numberdecreasing`, `IP_TIPOORGANO:alphabetical`, `IP_TIPOORGANO:reversealphabetical`, `Relevance` |
-| `--start` | plain HTTP only; `--ui` always returns the first page (raise `--per-page` instead) |
+| `--tipo-resolucion` (repeatable) | `SENTENCIA` (= `SENTENCIA_CASACION` + `SENTENCIA_OTRAS`), `SENTENCIA_CASACION` (casación L.O. 7/2015), `SENTENCIA_OTRAS`, `AUTO` (all autos), `AUTO_ACLARATORIO`, `AUTO_RECURSO` (= `AUTO_ADMISION` + `AUTO_INADMISION`, recurso de casación L.O. 7/2015), `AUTO_ADMISION`, `AUTO_INADMISION`, `AUTO_OTROS`, `ACUERDO` |
+| `--tipo-organo` (repeatable) | `TS` (Tribunal Supremo, all salas), `AN` (Audiencia Nacional, all), `TSJ` (Tribunal Superior de Justicia, all salas), `AP` (Audiencia Provincial), `JPI` (Primera Instancia / Sec. Civil), `JPII` (1ª Inst. e Instrucción), `JI` (Instrucción), `JCA` (Contencioso-Administrativo), `JSO` (Social), `JP` (Penal), `JM` (Mercantil), `JVM` (Violencia sobre la Mujer), `JMEN` (Menores), `JVP` (Vigilancia Penitenciaria). Combine with `--jurisdiccion` for one sala |
+| `--sort` | `IN_FECHARESOLUCION:decreasing` (default), `IN_FECHARESOLUCION:increasing`, `IN_FECHAENTRADA:numberdecreasing` ("lo más nuevo"), `IP_TIPOORGANO:alphabetical`, `IP_TIPOORGANO:reversealphabetical`, `Relevance` (the portal's "Coincidencia": best match first) |
+| `--start` | `1`, `1+per_page`, `1+2*per_page`… up to `200` (the portal shows at most 200 results per query). See "Pagination" below |
 
 A query is optional only when `--ecli`, `--roj` or `--ponente` is given.
 
@@ -138,53 +161,44 @@ After the loop, report honestly. Three outcomes:
 
 Two different refusals, two different fixes:
 
-- `server_error_or_waf` (HTTP 500 / generic error page) is rate limiting. Wait 3–5 minutes before the next search; `--ui` does not change this.
-- `search_rejected` ("*búsqueda no es válida*") on a plain-HTTP free-text search is not a body-format problem: a byte-correct body is still rejected because the portal only accepts free text from its own page. Rerun with `--ui`. With `--ui` it means a filter value the portal refuses (e.g. `--per-page` outside 10/20/30/50).
+- `server_error_or_waf` (HTTP 500 / generic error page) is rate limiting. Wait 3–5 minutes before the next search; the browser does not change this.
+- `search_rejected` ("*búsqueda no es válida*") on a plain-HTTP search is not a body-format problem: a byte-correct body is still rejected when the portal wants the request from its own page. Rerun with `--ui`. In browser mode it means a filter value the portal refuses.
 
 Keep searches a few seconds apart and stay within the loop budget below.
 
-## `--ui` mode
+## Browser mode
 
+- Used automatically whenever a free-text query is given; `--ui` forces it for a lookup without free text.
 - Needs `playwright-cli` on PATH; without it the script returns `{"error": "playwright_cli_missing"}`.
 - Uses the default `playwright-cli` session: opens one at `indexAN.jsp` if none is open, otherwise navigates the open one back to `indexAN.jsp` (a finished search hides the form). It removes the legal-notice modal itself.
 - Leaves the browser open, because "Document fetch" below runs in that session. Run `playwright-cli close` when the research is done.
-- Supports every filter flag except `--start`, which returns `{"error": "unsupported_in_ui_mode", "flag": "--start"}`.
+- Supports every filter flag, including `--start`.
+
+### Pagination
+
+The form's submit always restarts at result 1, so `--start 11` submits the form and then clicks through the page's own paginator to page 2. That is **two searches** against the WAF budget; prefer a larger `--per-page` when you only need more hits. `--start` beyond the last hit (or beyond 200) returns no items without a second request. Read one page at a time as the search loop needs it; never walk every page.
 
 ## Document fetch
 
-To get the full text of a document, follow the `url` field. It serves a PDF (`content-type: application/pdf`).
-
-> [!warning]
-> **`curl` does not work**, even with a browser User-Agent. The endpoint is session-bound, so a bare request returns an HTML error page that `curl -o sentencia.pdf` happily saves under a `.pdf` name — `file` reports "HTML document" and any PDF parser then fails on a file that looks superficially fine. Always check the magic bytes are `%PDF-`.
-
-Fetch from the **page context of the playwright session** that ran the search (the one `--ui` leaves open), which carries the cookies. Base64 the bytes, dump to a file, and decode — never let the base64 hit your context window:
+To read a judgment in full, pass a result's `url` to `--fetch`:
 
 ```bash
-OUT=/tmp/cendoj   # scratch dir
-U="<url-from-result>"
-playwright-cli eval "async () => { const r=await fetch('$U',{credentials:'include'}); const b=new Uint8Array(await r.arrayBuffer()); let s=''; for(let i=0;i<b.length;i++) s+=String.fromCharCode(b[i]); return btoa(s); }" > "$OUT/raw.txt" 2>&1
-
-python3 - "$OUT" <<'EOF'
-import re, sys, base64, pathlib
-out = pathlib.Path(sys.argv[1])
-m = re.search(r'"([A-Za-z0-9+/=]{500,})"', (out / 'raw.txt').read_text())
-if not m:
-    print('NO BASE64 FOUND'); sys.exit(1)
-d = base64.b64decode(m.group(1))
-(out / 'sent.pdf').write_bytes(d)
-print('bytes', len(d), 'magic', d[:5])
-EOF
-
-pdftotext "$OUT/sent.pdf" "$OUT/sent.txt"
+<skill-path>/cendoj_search.py --fetch "<url-from-result>" --out /tmp/cendoj
+# {"pdf": "/tmp/cendoj/<id>.pdf", "bytes": 126507, "text": "/tmp/cendoj/<id>.txt"}
 ```
 
-Then grep `sent.txt` for the fact keywords and read the fundamentos jurídicos. The `>` redirect matters: a judgment is ~130 KB, so the base64 is ~180 KB of noise you must keep out of the transcript.
+- Downloads **one** document per invocation, from the page context of the `playwright-cli` session (opened at the portal first if none is open), because the document endpoint is session-bound: a bare `curl` gets an HTML error page saved under a `.pdf` name.
+- Checks the bytes start with `%PDF-`; otherwise returns `{"error": "not_a_pdf", "status": ..., "content_type": ...}` (an HTTP 500 there is the WAF).
+- Writes `<id>.pdf` into `--out` and, if `pdftotext` is on PATH, `<id>.txt` next to it (`"text": null` otherwise). The PDF bytes never reach stdout.
+- Only accepts `https://www.poderjudicial.es/search/<db>/openDocument/<32 hex>/<yyyymmdd>` URLs. Each fetch counts against the WAF budget like a search.
 
-The URL pattern is `/search/AN/openDocument/<UUID32>/<YYYYMMDD>` where the trailing date is the **optimization date** (when IDOL indexed it), NOT the resolution date — that one is in `data-fechares`.
+Then grep the `.txt` for the fact keywords and read the fundamentos jurídicos.
+
+The URL's trailing date is the **optimization date** (when IDOL indexed it), NOT the resolution date — that one is in `fechares`.
 
 ## Wire-format gotchas (already handled by the script — for reference)
 
-These are the body rules the page itself follows. Getting them right is necessary but not sufficient: for free-text searches a byte-correct body posted from outside the page is still rejected with "*búsqueda no es válida*", which is why free text goes through `--ui`.
+These are the body rules the page itself follows. Getting them right is necessary but not sufficient: for free-text searches a byte-correct body posted from outside the page is still rejected with "*búsqueda no es válida*", which is why free text goes through the browser.
 
 | Quirk | What works | What breaks |
 |---|---|---|
@@ -195,6 +209,8 @@ These are the body rules the page itself follows. Getting them right is necessar
 | Sticky session | `JSESSIONID=...sidolapp01..04` (suffix is sticky) | strip suffix → server can't find session, 500 |
 | Bootstrap | always `GET /search/indexAN.jsp` first | direct POST without prior GET → 403 |
 | `recordsPerPage` | `10`, `20`, `30`, `50` | `15` → "búsqueda no es válida" |
+| `SUBTIPORESOLUCION` | leaf values joined by `\|`: `SENTENCIA CASACION\|SENTENCIA OTRAS` | |
+| `TIPOORGANOPUB` | each selected option pipe-wrapped: `\|31\|31201202\|33\|34\|` (TSJ) | |
 
 ## Legal context
 
