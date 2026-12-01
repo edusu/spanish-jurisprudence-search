@@ -5,14 +5,17 @@ description: Search Spanish jurisprudence at CENDOJ (Poder Judicial). Use when u
 
 # CENDOJ jurisprudence search
 
-Searches the official Spanish jurisprudence database at `poderjudicial.es/search` using the reverse-engineered Struts/IDOL endpoint. There is **no public REST API** — this skill wraps the internal `search.action` endpoint that the JS frontend uses, handling the wire-format quirks.
+Searches the official Spanish jurisprudence database at `poderjudicial.es/search`. There is **no public REST API**; the portal's JS frontend posts to an internal Struts/IDOL `search.action` endpoint, and the script parses that endpoint's XHTML response into JSON.
+
+The portal only accepts **free-text** searches issued by its own page: a direct POST with a byte-identical body comes back as "*búsqueda no es válida*". So free text goes through `--ui`, which drives the real form in a browser via `playwright-cli`. Identifier lookups (`--ecli`, `--roj`) work over plain HTTP.
 
 ## Tooling
 
 `<skill-path>` below is this skill's own base directory, reported when the skill loads. The script sits at its root, so the skill works from whatever location it is installed in — do not hardcode an absolute path.
 
-- **Primary**: `<skill-path>/cendoj_search.py` — pure-stdlib Python script. Bootstraps session, posts query, parses XHTML, returns JSON.
-- **Fallback**: when the WAF blocks the script (HTTP 500 / "vuelva a probar dentro de unos minutos"), use `playwright-cli` to drive the UI directly — see "WAF fallback" below.
+- `<skill-path>/cendoj_search.py` — pure-stdlib Python script, same arguments and JSON output in both modes:
+  - **`--ui` (use for any free-text query)**: fills and submits the portal's own form in the `playwright-cli` browser session, then parses the `search.action` response that the page receives. Needs `playwright-cli` on PATH. See "`--ui` mode" below.
+  - **Plain HTTP (default)**: bootstraps a session with `urllib` and posts the form body. Use it for `--ecli` / `--roj` lookups. A free-text query sent this way returns `{"error": "search_rejected"}`; rerun it with `--ui`.
 
 ## When to use it
 
@@ -25,23 +28,20 @@ Trigger on any of these:
 ## Quick usage
 
 ```bash
-# Basic search
-<skill-path>/cendoj_search.py "responsabilidad patrimonial sanitaria"
+# Free-text search (needs --ui)
+<skill-path>/cendoj_search.py --ui "responsabilidad patrimonial sanitaria"
 
 # Filtered: sala social + Canarias + fechas
-<skill-path>/cendoj_search.py "despido nulo víctima violencia género" \
+<skill-path>/cendoj_search.py --ui "despido nulo víctima violencia género" \
   --jurisdiccion SOCIAL --comunidad CANARIAS \
-  --desde 01/01/2023 --hasta 31/12/2024 --per-page 15
+  --desde 01/01/2023 --hasta 31/12/2024 --per-page 20
 
-# Lookup by exact identifier
-<skill-path>/cendoj_search.py "" --ecli "ECLI:ES:TSJICAN:2024:913"
-<skill-path>/cendoj_search.py "" --roj "STSJ ICAN 287/2026"
-
-# Pagination (start=1 → 11 → 21 …)
-<skill-path>/cendoj_search.py "art 41 ET" --start 11 --per-page 10
+# Lookup by exact identifier (plain HTTP is enough)
+<skill-path>/cendoj_search.py --ecli "ECLI:ES:TSJICAN:2024:913"
+<skill-path>/cendoj_search.py --roj "STSJ ICAN 287/2026"
 
 # Truncate the `text` field for compact output
-<skill-path>/cendoj_search.py "..." --truncate 300
+<skill-path>/cendoj_search.py --ui "..." --truncate 300
 ```
 
 Output is JSON to stdout: `{"total": N, "count": M, "items": [...]}`. Each item has `ref`, `db`, `fechares` (YYYYMMDD), `url` (link to the full document), and `text` (extracted résumé / first paragraph).
@@ -53,6 +53,11 @@ Output is JSON to stdout: `{"total": N, "count": M, "items": [...]}`. Each item 
 | `--jurisdiccion` (repeatable) | `CIVIL`, `PENAL`, `CONTENCIOSO`, `SOCIAL`, `MILITAR`, `ESPECIAL` |
 | `--comunidad` | `CANARIAS`, `MADRID`, `CATALUÑA`, `ANDALUCÍA`, `ARAGÓN`, `ASTURIAS`, `BALEARES`, `CANTABRIA`, `CASTILLA_LA_MANCHA`, `CASTILLA_Y_LEÓN`, `CEUTA`, `COMUNIDAD_VALENCIANA`, `EXTREMADURA`, `GALICIA`, `LA_RIOJA`, `MELILLA`, `MURCIA`, `NAVARRA`, `PAÍS_VASCO` |
 | `--desde` / `--hasta` | `dd/mm/yyyy` |
+| `--per-page` | `10`, `20`, `30`, `50` (the portal rejects other values) |
+| `--sort` | `IN_FECHARESOLUCION:decreasing` (default), `IN_FECHARESOLUCION:increasing`, `IN_FECHAENTRADA:numberdecreasing`, `IP_TIPOORGANO:alphabetical`, `IP_TIPOORGANO:reversealphabetical`, `Relevance` |
+| `--start` | plain HTTP only; `--ui` always returns the first page (raise `--per-page` instead) |
+
+A query is optional only when `--ecli`, `--roj` or `--ponente` is given.
 
 ## Search strategy — IDOL behavior
 
@@ -129,48 +134,21 @@ After the loop, report honestly. Three outcomes:
 ## WAF / rate-limit awareness
 
 > [!warning]
-> The portal has an aggressive WAF. After ~5 rapid requests from the same IP it returns HTTP 500 with the page "*Vuelva a probar dentro de unos minutos*". The script reports this as `{"error": "server_error_or_waf"}`.
+> The portal has an aggressive WAF. After ~5 rapid requests from the same IP it returns HTTP 500 with the page "*Vuelva a probar dentro de unos minutos*". The script reports this as `{"error": "server_error_or_waf"}` in both modes.
 
-Mitigations baked into the script:
-- Realistic Chrome User-Agent
-- Proper `X-Requested-With`, `Accept`, `Referer` headers
-- Sleep `--delay 0.5` (default) between bootstrap and search
-- Stdlib `urllib` with cookie jar to maintain JSESSIONID with sticky `.sidolappNN` suffix
+Two different refusals, two different fixes:
 
-If blocked:
-1. Wait 3–5 minutes and retry.
-2. If still blocked, switch to **playwright-cli fallback** (driving the UI in a real browser bypasses WAF fingerprinting since requests carry the browser's TLS/JA3 signature).
+- `server_error_or_waf` (HTTP 500 / generic error page) is rate limiting. Wait 3–5 minutes before the next search; `--ui` does not change this.
+- `search_rejected` ("*búsqueda no es válida*") on a plain-HTTP free-text search is not a body-format problem: a byte-correct body is still rejected because the portal only accepts free text from its own page. Rerun with `--ui`. With `--ui` it means a filter value the portal refuses (e.g. `--per-page` outside 10/20/30/50).
 
-## WAF fallback — playwright-cli
+Keep searches a few seconds apart and stay within the loop budget below.
 
-When the script returns `server_error_or_waf` repeatedly, use `playwright-cli` to drive the UI:
+## `--ui` mode
 
-```bash
-playwright-cli open https://www.poderjudicial.es/search/indexAN.jsp
-# Force-close the legal modal (more reliable than clicking ×):
-playwright-cli eval "() => { document.getElementById('modalAvisoLegal')?.remove(); document.body.classList.remove('modal-open'); document.querySelector('.modal-backdrop')?.remove(); return 'ok'; }"
-
-# Type query
-playwright-cli fill "#frmBusquedajurisprudencia_TEXT" "your query here"
-
-# Tag the Jurisdicción button (it has no stable id):
-playwright-cli eval "() => { const sel=document.getElementById('frmBusquedajurisprudencia_JURISDICCION'); let p=sel.parentElement; while(p){ const b=p.querySelector('button.multiselect.dropdown-toggle'); if(b){b.id='__jurisbtn__'; break;} p=p.parentElement; } return 'tagged'; }"
-playwright-cli click "#__jurisbtn__"
-playwright-cli click "input[type=checkbox][value=SOCIAL]"
-playwright-cli click "#__jurisbtn__"
-
-# Comunidad (Las Palmas / Tenerife both via CANARIAS):
-playwright-cli click "#COMUNIDADmultiselec"
-playwright-cli click "#chkCOM_CANARIAS"
-playwright-cli click "#COMUNIDADmultiselec"
-
-# Capture the XHR before clicking Buscar:
-playwright-cli eval "() => { window.__log=[]; const O=window.XMLHttpRequest; function P(){const x=new O(); let _u,_b; const op=x.open; x.open=function(m,u){_u=u;return op.apply(x,arguments);}; const sn=x.send; x.send=function(b){_b=b; x.addEventListener('loadend',()=>window.__log.push({url:_u,body:_b?String(_b):null,resp:x.responseText||''})); return sn.apply(x,arguments);}; return x;} P.prototype=O.prototype; window.XMLHttpRequest=P; return 'ok'; }"
-playwright-cli click "#srcjur_search"
-
-# Read the parsed results:
-playwright-cli eval "() => { const e=(window.__log||[]).find(x=>x.url&&x.url.includes('search.action')); if(!e) return 'no-call'; const doc=new DOMParser().parseFromString(e.resp,'text/html'); const total=doc.querySelector('[data-totalhits]')?.getAttribute('data-totalhits'); const items=[...doc.querySelectorAll('div.row.searchresult.doc')].slice(0,15).map(el=>({ref:el.getAttribute('data-ref'),db:el.getAttribute('data-db'),fechares:el.getAttribute('data-fechares'),url:el.querySelector('a[data-link]')?.getAttribute('data-link'),text:el.innerText.replace(/\\s+/g,' ').trim().slice(0,800)})); return {total, items}; }"
-```
+- Needs `playwright-cli` on PATH; without it the script returns `{"error": "playwright_cli_missing"}`.
+- Uses the default `playwright-cli` session: opens one at `indexAN.jsp` if none is open, otherwise navigates the open one back to `indexAN.jsp` (a finished search hides the form). It removes the legal-notice modal itself.
+- Leaves the browser open, because "Document fetch" below runs in that session. Run `playwright-cli close` when the research is done.
+- Supports every filter flag except `--start`, which returns `{"error": "unsupported_in_ui_mode", "flag": "--start"}`.
 
 ## Document fetch
 
@@ -179,7 +157,7 @@ To get the full text of a document, follow the `url` field. It serves a PDF (`co
 > [!warning]
 > **`curl` does not work**, even with a browser User-Agent. The endpoint is session-bound, so a bare request returns an HTML error page that `curl -o sentencia.pdf` happily saves under a `.pdf` name — `file` reports "HTML document" and any PDF parser then fails on a file that looks superficially fine. Always check the magic bytes are `%PDF-`.
 
-Fetch from the **page context of the playwright session** that ran the search, which carries the cookies. Base64 the bytes, dump to a file, and decode — never let the base64 hit your context window:
+Fetch from the **page context of the playwright session** that ran the search (the one `--ui` leaves open), which carries the cookies. Base64 the bytes, dump to a file, and decode — never let the base64 hit your context window:
 
 ```bash
 OUT=/tmp/cendoj   # scratch dir
@@ -206,7 +184,7 @@ The URL pattern is `/search/AN/openDocument/<UUID32>/<YYYYMMDD>` where the trail
 
 ## Wire-format gotchas (already handled by the script — for reference)
 
-If you ever need to call the API directly from another tool, watch out for:
+These are the body rules the page itself follows. Getting them right is necessary but not sufficient: for free-text searches a byte-correct body posted from outside the page is still rejected with "*búsqueda no es válida*", which is why free text goes through `--ui`.
 
 | Quirk | What works | What breaks |
 |---|---|---|
@@ -216,6 +194,7 @@ If you ever need to call the API directly from another tool, watch out for:
 | `VALUESCOMUNIDAD` value | `CANARIAS(C) \| ` (with `(C)` + trailing pipe + space) | `ALL@ALL@CANARIAS` (the HTML form `value`) → rejected |
 | Sticky session | `JSESSIONID=...sidolapp01..04` (suffix is sticky) | strip suffix → server can't find session, 500 |
 | Bootstrap | always `GET /search/indexAN.jsp` first | direct POST without prior GET → 403 |
+| `recordsPerPage` | `10`, `20`, `30`, `50` | `15` → "búsqueda no es válida" |
 
 ## Legal context
 
@@ -227,11 +206,3 @@ If you ever need to call the API directly from another tool, watch out for:
 - Mass downloading: **prohibited** — and the WAF enforces it technically.
 
 This skill is for **personal queries**, not bulk extraction. Don't loop over thousands of results.
-
-## See also
-
-Full reverse-engineering writeup with code samples (Python and Rust) lives in the user's vault:
-
-```
-/Users/edusu/Obsidian/research/tech/cendoj-api-jurisprudencia.md
-```

@@ -1,12 +1,26 @@
 # cendoj-search
 
-A thin, well-behaved HTTP client for the public Spanish jurisprudence search
-portal operated by the Consejo General del Poder Judicial (CGPJ) at
-[`poderjudicial.es/search`](https://www.poderjudicial.es/search/indexAN.jsp).
+A small, well-behaved command-line client for the public Spanish
+jurisprudence search portal operated by the Consejo General del Poder Judicial
+(CGPJ) at [`poderjudicial.es/search`](https://www.poderjudicial.es/search/indexAN.jsp).
 
-The portal exposes no public REST API. This tool reproduces, from a script,
-the exact request that the portal's own JavaScript frontend sends when a user
-clicks **"Buscar"**, and parses the HTML response back into JSON. Nothing more.
+The portal exposes no public REST API. Its JavaScript frontend posts the
+search form to an internal endpoint when a user clicks **"Buscar"**; this tool
+gets that one response and parses it into JSON. Nothing more.
+
+It has two modes with the same arguments and output:
+
+- **Plain HTTP (default).** A stdlib `urllib` client loads the search page,
+  then posts the form body. This works for lookups by ECLI or ROJ. It does
+  **not** work for free-text queries: the portal rejects them ("búsqueda no es
+  válida") unless they come from its own page, even when the body is
+  byte-identical to the browser's.
+- **`--ui`.** Opens the search page in a local browser through
+  `playwright-cli`, fills the
+  form, clicks **"Buscar"**, and parses the response the page receives. This
+  is what a person does by hand, one search at a time; use it for free text.
+  The browser session stays open so the documents in the results can be
+  fetched from it, and is closed with `playwright-cli close`.
 
 ## What it is for
 
@@ -22,8 +36,10 @@ clicks **"Buscar"**, and parses the HTML response back into JSON. Nothing more.
   rotation, and no retry-on-WAF. It is a single-shot client.
 - **An evasion tool.** The portal has a WAF that throttles rapid requests.
   When it triggers, the script reports `{"error": "server_error_or_waf"}`
-  and **stops**. It does not rotate user agents, spoof TLS fingerprints,
-  distribute load, or otherwise attempt to bypass rate limits.
+  and **stops**, in both modes. It does not rotate user agents, spoof TLS
+  fingerprints, distribute load, or otherwise attempt to bypass rate limits.
+  `--ui` uses the portal's own page as published; it does not forge the
+  page's requests from a script.
 - **A bulk exporter.** Output is JSON to stdout intended for ad-hoc display,
   with no persistence layer, cache, or batch mode.
 
@@ -34,7 +50,8 @@ The client is deliberately conservative:
 | Behavior | Why |
 |---|---|
 | Bootstraps with a real `GET /search/indexAN.jsp` first | Same handshake the portal expects from a browser; no session forgery |
-| Single sequential request per invocation | No concurrency, no batching |
+| Single sequential search per invocation | No concurrency, no batching |
+| `--ui` submits the real form once and reads its response | Same traffic as a person clicking "Buscar" |
 | Default `--delay 0.5s` between bootstrap and search | Avoids hammering the endpoint |
 | Stops on WAF response, surfaces error to user | No retry loops, no evasion |
 | Standard browser `User-Agent` (Chrome on macOS) | Not impersonating CGPJ infrastructure or another service |
@@ -48,13 +65,17 @@ operating a different tool with a different profile. That is on you.
 See [`SKILL.md`](./SKILL.md) for full documentation, including filter values
 and query strategy for the underlying Autonomy IDOL backend.
 
-Quick example:
+Quick examples:
 
 ```bash
-./cendoj_search.py "responsabilidad patrimonial sanitaria" \
+./cendoj_search.py --ui "responsabilidad patrimonial sanitaria" \
   --jurisdiccion CONTENCIOSO --comunidad MADRID \
   --desde 01/01/2023 --hasta 31/12/2024 --per-page 10
+
+./cendoj_search.py --ecli "ECLI:ES:TSJICAN:2024:913"
 ```
+
+Offline tests (no network): `python3 -m unittest` from the repository root.
 
 ## Disclaimer
 
