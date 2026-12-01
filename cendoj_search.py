@@ -157,7 +157,7 @@ class CendojSession:
             for v in vals:
                 if v not in JURISDICCIONES:
                     raise ValueError(f"jurisdiccion must be one of {JURISDICCIONES}, got {v!r}")
-            parts.append(f"JURISDICCION={_enc('|' + '|'.join(vals) + '|')}")
+            parts.append(f"JURISDICCION={_enc(''.join(f'|{v}|' for v in vals))}")
         if comunidad:
             if comunidad not in COMUNIDADES:
                 raise ValueError(f"comunidad must be one of {COMUNIDADES}, got {comunidad!r}")

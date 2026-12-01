@@ -104,10 +104,11 @@ class HttpBodyTest(unittest.TestCase):
 
         s = CendojSession()
         s.opener, s._bootstrapped = FakeOpener(), True
-        s.search("", ecli="ECLI:ES:TS:2014:3877", tipo_resolucion=["SENTENCIA", "SENTENCIA_OTRAS", "ACUERDO"], tipo_organo=["TSJ", "AP"])
+        s.search("", ecli="ECLI:ES:TS:2014:3877", tipo_resolucion=["SENTENCIA", "SENTENCIA_OTRAS", "ACUERDO"], tipo_organo=["TSJ", "AP"], jurisdiccion=["CIVIL", "SOCIAL"])
         # Same encoding the portal page sent for --tipo-resolucion SENTENCIA --tipo-organo TSJ.
         self.assertIn("&SUBTIPORESOLUCION=SENTENCIA+CASACION%7CSENTENCIA+OTRAS%7CACUERDO", sent[0])
         self.assertIn("&TIPOORGANOPUB=%7C31%7C31201202%7C33%7C34%7C%7C37%7C", sent[0])
+        self.assertIn("&JURISDICCION=%7CCIVIL%7C%7CSOCIAL%7C", sent[0])
 
 
 class ArgsTest(unittest.TestCase):
