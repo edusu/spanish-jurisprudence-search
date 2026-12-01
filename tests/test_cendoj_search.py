@@ -1,8 +1,12 @@
 import io
+import tempfile
 import unittest
 from contextlib import redirect_stderr
+from pathlib import Path
+from unittest import mock
 
-from cendoj_search import CendojSession, _enc, main
+import cendoj_search
+from cendoj_search import MIN_REQUEST_GAP, CendojSession, _enc, _space_requests, main
 
 # Trimmed from a real search.action response: the first block keeps the real
 # markup (title links, metadatos, summary, actions); the second has none of it.
@@ -104,11 +108,39 @@ class HttpBodyTest(unittest.TestCase):
 
         s = CendojSession()
         s.opener, s._bootstrapped = FakeOpener(), True
-        s.search("", ecli="ECLI:ES:TS:2014:3877", tipo_resolucion=["SENTENCIA", "SENTENCIA_OTRAS", "ACUERDO"], tipo_organo=["TSJ", "AP"], jurisdiccion=["CIVIL", "SOCIAL"])
+        with mock.patch.object(cendoj_search, "_space_requests"):
+            s.search("", ecli="ECLI:ES:TS:2014:3877", tipo_resolucion=["SENTENCIA", "SENTENCIA_OTRAS", "ACUERDO"], tipo_organo=["TSJ", "AP"], jurisdiccion=["CIVIL", "SOCIAL"])
         # Same encoding the portal page sent for --tipo-resolucion SENTENCIA --tipo-organo TSJ.
         self.assertIn("&SUBTIPORESOLUCION=SENTENCIA+CASACION%7CSENTENCIA+OTRAS%7CACUERDO", sent[0])
         self.assertIn("&TIPOORGANOPUB=%7C31%7C31201202%7C33%7C34%7C%7C37%7C", sent[0])
         self.assertIn("&JURISDICCION=%7CCIVIL%7C%7CSOCIAL%7C", sent[0])
+
+
+class SpaceRequestsTest(unittest.TestCase):
+    def run_at(self, now, state):
+        with mock.patch.object(cendoj_search, "LAST_REQUEST_FILE", state), \
+                mock.patch.object(cendoj_search.time, "time", return_value=now), \
+                mock.patch.object(cendoj_search.time, "sleep") as sleep, \
+                redirect_stderr(io.StringIO()):
+            _space_requests()
+        return [c.args[0] for c in sleep.call_args_list]
+
+    def test_waits_for_the_remainder_and_records(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d) / "last"
+            self.assertEqual(self.run_at(1000.0, state), [])
+            self.assertEqual(float(state.read_text()), 1000.0)
+            self.assertEqual(self.run_at(1002.0, state), [MIN_REQUEST_GAP - 2])
+            self.assertEqual(self.run_at(1002.0 + MIN_REQUEST_GAP, state), [])
+
+    def test_bad_state_never_blocks(self):
+        with tempfile.TemporaryDirectory() as d:
+            state = Path(d) / "last"
+            state.write_text("garbage")
+            self.assertEqual(self.run_at(1000.0, state), [])
+            state.write_text("1e300")
+            self.assertEqual(self.run_at(1000.0, state), [MIN_REQUEST_GAP])
+            self.assertEqual(self.run_at(1000.0, Path(d) / "missing" / "last"), [])
 
 
 class ArgsTest(unittest.TestCase):

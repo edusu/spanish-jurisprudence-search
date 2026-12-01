@@ -32,6 +32,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from base64 import b64decode
 from datetime import datetime
@@ -96,6 +97,10 @@ TIPOS_ORGANO = {
 }
 # The portal never returns more than this many results for one query.
 MAX_RESULTS = 200
+# Consecutive search/document requests, across invocations, are kept at least this many
+# seconds apart; the time of the last one is shared through LAST_REQUEST_FILE.
+MIN_REQUEST_GAP = 5
+LAST_REQUEST_FILE = Path(tempfile.gettempdir()) / "cendoj_search.last_request"
 DOC_URL = re.compile(rf"{re.escape(BASE)}/[A-Z]+/openDocument/([0-9a-f]{{32}})/\d{{8}}")
 
 
@@ -110,6 +115,23 @@ def _enc(s: str) -> str:
     Everything else (including ':' inside `sort`) is encoded normally.
     """
     return quote(s, safe="()").replace("%20", "+")
+
+
+def _space_requests() -> None:
+    """Sleep until MIN_REQUEST_GAP seconds have passed since the last portal request, then record this one."""
+    try:
+        wait = float(LAST_REQUEST_FILE.read_text()) + MIN_REQUEST_GAP - time.time()
+    except (OSError, ValueError):
+        wait = 0
+    if wait > 0:
+        # Capped so a timestamp from the future (clock change, corrupt file) never stalls a search.
+        wait = min(wait, MIN_REQUEST_GAP)
+        print(f"waiting {wait:.1f}s between portal requests", file=sys.stderr)
+        time.sleep(wait)
+    try:
+        LAST_REQUEST_FILE.write_text(str(time.time()))
+    except OSError:
+        pass
 
 
 class CendojSession:
@@ -192,6 +214,7 @@ class CendojSession:
                 "Origin": ORIGIN,
             },
         )
+        _space_requests()
         with self.opener.open(req, timeout=20) as r:
             html = r.read().decode("utf-8", errors="replace")
 
@@ -448,6 +471,7 @@ def ui_search(
         _pw("fill", "#frmBusquedajurisprudencia_TEXT", text)
 
     seen = set(_search_requests())
+    _space_requests()
     _pw("click", "#srcjur_search")
     result = _await_query(seen)
     if result is None:
@@ -465,6 +489,7 @@ def ui_search(
 
     seen = set(_search_requests())
     page = (start - 1) // per_page + 1
+    _space_requests()
     _pw("eval", f"() => {{ goToPage('jurisprudencia', {json.dumps(page)}); return 'ok'; }}")
     return _await_query(seen) or {
         "error": "ui_no_response",
@@ -492,6 +517,7 @@ def fetch_document(url: str, out_dir: str) -> dict:
         " for (let i = 0; i < b.length; i += 0x8000) s += String.fromCharCode.apply(null, b.subarray(i, i + 0x8000));"
         " return {status: r.status, type: r.headers.get('content-type'), b64: btoa(s)}; }"
     )
+    _space_requests()
     got = json.loads(_pw("eval", js))
     data = b64decode(got["b64"])
     if not data.startswith(b"%PDF-"):
