@@ -60,6 +60,7 @@ The client is deliberately conservative:
 | Browser mode submits the real form once and reads its response | Same traffic as a person clicking "Buscar" |
 | `--fetch` takes one document URL, no batch mode | Same as a person opening one result |
 | Default `--delay 0.5s` between bootstrap and search | Avoids hammering the endpoint |
+| At least 5 s between consecutive searches and fetches, across invocations | Back-to-back runs cannot burst the endpoint |
 | Stops on WAF response, surfaces error to user | No retry loops, no evasion |
 | Standard browser `User-Agent` (Chrome on macOS) | Not impersonating CGPJ infrastructure or another service |
 | No persistent cache, no bulk store | Output goes to stdout and disappears |

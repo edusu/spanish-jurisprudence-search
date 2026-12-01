@@ -5,26 +5,18 @@ description: Search Spanish jurisprudence at CENDOJ (Poder Judicial). Use when u
 
 # CENDOJ jurisprudence search
 
-Searches the official Spanish jurisprudence database at `poderjudicial.es/search`. There is **no public REST API**; the portal's JS frontend posts to an internal Struts/IDOL `search.action` endpoint, and the script parses that endpoint's XHTML response into JSON.
-
-The portal only accepts **free-text** searches issued by its own page: a direct POST with a byte-identical body comes back as "*búsqueda no es válida*". So any query with free text runs in a browser automatically, driving the real form via `playwright-cli`. Identifier lookups (`--ecli`, `--roj`) with no free text work over plain HTTP.
+Searches the official Spanish jurisprudence database at `poderjudicial.es/search`, which has no public API, and returns the results as JSON.
 
 ## Tooling
 
-`<skill-path>` below is this skill's own base directory, reported when the skill loads. The script sits at its root, so the skill works from whatever location it is installed in — do not hardcode an absolute path.
+`<skill-path>` below is this skill's own base directory, reported when the skill loads; do not hardcode an absolute path. `<skill-path>/cendoj_search.py` is a pure-stdlib Python script with two modes that take the same arguments and print the same JSON:
 
-- `<skill-path>/cendoj_search.py` — pure-stdlib Python script, same arguments and JSON output in both modes:
-  - **Browser (automatic for any free-text query)**: fills and submits the portal's own form in the `playwright-cli` browser session, then parses the `search.action` response that the page receives. Needs `playwright-cli` on PATH. `--ui` forces it for a lookup with no free text. See "Browser mode" below.
-  - **Plain HTTP (default for lookups)**: bootstraps a session with `urllib` and posts the form body. Used for `--ecli` / `--roj` / `--ponente` lookups without free text.
-  - **`--fetch <url> --out <dir>`**: downloads one result document as a PDF through the browser session. See "Document fetch" below.
+- **Browser**, automatic for any free-text query: drives the portal's own search form in the `playwright-cli` browser, because the portal rejects free-text searches its page did not issue ("*búsqueda no es válida*"). `--ui` forces it for a lookup. See "Browser mode".
+- **Plain HTTP**, the default for `--ecli` / `--roj` / `--ponente` lookups without free text.
 
-## When to use it
+`--fetch <url> --out <dir>` downloads one result document as a PDF; see "Document fetch".
 
-Trigger on any of these:
-- User asks for a sentencia ("busca una sentencia de…", "encuéntrame jurisprudencia sobre…")
-- User mentions a tribunal: TS, TSJ, AN, AP, JSO, JCA
-- User cites an ECLI or ROJ
-- User asks about case law on an article (art. 41 ET, art. 50 ET, art. 1124 CC, etc.)
+To modify the script or call the endpoint by hand, read `references/wire-format.md` (request body rules); it is not needed to run searches.
 
 ## Quick usage
 
@@ -47,9 +39,6 @@ Trigger on any of these:
 
 # Truncate `text` and `resumen` for compact output
 <skill-path>/cendoj_search.py "..." --truncate 300
-
-# Download one document from a result's `url`
-<skill-path>/cendoj_search.py --fetch "<url-from-result>" --out /tmp/cendoj
 ```
 
 Output is JSON to stdout: `{"total": N, "count": M, "items": [...]}`. `total` is the portal's hit count; only the first 200 can be paged through. Each item has:
@@ -157,21 +146,19 @@ After the loop, report honestly. Three outcomes:
 ## WAF / rate-limit awareness
 
 > [!warning]
-> The portal has an aggressive WAF. After ~5 rapid requests from the same IP it returns HTTP 500 with the page "*Vuelva a probar dentro de unos minutos*". The script reports this as `{"error": "server_error_or_waf"}` in both modes.
+> The portal has an aggressive WAF. After ~5 rapid requests from the same IP it returns HTTP 500 with the page "*Vuelva a probar dentro de unos minutos*".
+
+The script keeps consecutive searches and fetches at least 5 seconds apart, across invocations, and prints `waiting …s between portal requests` to stderr when it pauses; add no sleeps of your own. The spacing does not enlarge the budget: the 2–3 refinement passes of the search loop still stand.
 
 Two different refusals, two different fixes:
 
-- `server_error_or_waf` (HTTP 500 / generic error page) is rate limiting. Wait 3–5 minutes before the next search; the browser does not change this.
-- `search_rejected` ("*búsqueda no es válida*") on a plain-HTTP search is not a body-format problem: a byte-correct body is still rejected when the portal wants the request from its own page. Rerun with `--ui`. In browser mode it means a filter value the portal refuses.
-
-Keep searches a few seconds apart and stay within the loop budget below.
+- `server_error_or_waf` (HTTP 500 / generic error page, in both modes) is rate limiting. Stop and wait 3–5 minutes before the next request; the browser does not change this.
+- `search_rejected` ("*búsqueda no es válida*") on a plain-HTTP search means the portal wants the request from its own page, not that the body is wrong: rerun with `--ui`. In browser mode it means a filter value the portal refuses.
 
 ## Browser mode
 
-- Used automatically whenever a free-text query is given; `--ui` forces it for a lookup without free text.
 - Needs `playwright-cli` on PATH; without it the script returns `{"error": "playwright_cli_missing"}`.
-- Uses the default `playwright-cli` session: opens one at `indexAN.jsp` if none is open, otherwise navigates the open one back to `indexAN.jsp` (a finished search hides the form). It removes the legal-notice modal itself.
-- Leaves the browser open, because "Document fetch" below runs in that session. Run `playwright-cli close` when the research is done.
+- Uses the default `playwright-cli` session, opening one at the portal if none is open, and leaves it open for "Document fetch". Run `playwright-cli close` when the research is done.
 - Supports every filter flag, including `--start`.
 
 ### Pagination
@@ -195,22 +182,6 @@ To read a judgment in full, pass a result's `url` to `--fetch`:
 Then grep the `.txt` for the fact keywords and read the fundamentos jurídicos.
 
 The URL's trailing date is the **optimization date** (when IDOL indexed it), NOT the resolution date — that one is in `fechares`.
-
-## Wire-format gotchas (already handled by the script — for reference)
-
-These are the body rules the page itself follows. Getting them right is necessary but not sufficient: for free-text searches a byte-correct body posted from outside the page is still rejected with "*búsqueda no es válida*", which is why free text goes through the browser.
-
-| Quirk | What works | What breaks |
-|---|---|---|
-| Spaces in body | `+` (form-urlencoded) | `%20` → "búsqueda no es válida" |
-| Parens in `VALUESCOMUNIDAD` | `CANARIAS(C)` literal | `CANARIAS%28C%29` → rejected |
-| `JURISDICCION` multi-value | `\|SOCIAL\|` (pipe-wrapped) | `SOCIAL` (bare) → no filter applied silently |
-| `VALUESCOMUNIDAD` value | `CANARIAS(C) \| ` (with `(C)` + trailing pipe + space) | `ALL@ALL@CANARIAS` (the HTML form `value`) → rejected |
-| Sticky session | `JSESSIONID=...sidolapp01..04` (suffix is sticky) | strip suffix → server can't find session, 500 |
-| Bootstrap | always `GET /search/indexAN.jsp` first | direct POST without prior GET → 403 |
-| `recordsPerPage` | `10`, `20`, `30`, `50` | `15` → "búsqueda no es válida" |
-| `SUBTIPORESOLUCION` | leaf values joined by `\|`: `SENTENCIA CASACION\|SENTENCIA OTRAS` | |
-| `TIPOORGANOPUB` | each selected option pipe-wrapped: `\|31\|31201202\|33\|34\|` (TSJ) | |
 
 ## Legal context
 
